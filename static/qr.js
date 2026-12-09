@@ -1261,7 +1261,8 @@ module.exports = QRCode;
 return module.exports; })();
 var QRCode = M["index"], ECL = M["QRErrorCorrectLevel"];
 /* LCQR.svg(text, pixels) -> an SVG QR code (dark navy on white, with a quiet border) */
-window.LCQR = window.HBQR = {svg: function (text, px) {
+window.LCQR = window.HBQR = {matrix: function (text) { var q = new QRCode(-1, ECL.M); q.addData(text); q.make(); return { n: q.getModuleCount(), dark: function (r, c) { return q.isDark(r, c); } }; },
+svg: function (text, px) {
   var q = new QRCode(-1, ECL.M); q.addData(text); q.make();
   var n = q.getModuleCount(), b = 4, s = n + b * 2, d = '';
   for (var r = 0; r < n; r++) for (var c = 0; c < n; c++) if (q.isDark(r, c)) d += 'M' + (c + b) + ' ' + (r + b) + 'h1v1h-1z';

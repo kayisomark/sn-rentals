@@ -1,59 +1,78 @@
-# Lacade Apartments · v1.1.0
+# S & N Rentals · v2.0.0
 
-Apartment management system for **Block A and Block B (5 houses each)**: rent, tenants, expenses, cash and bank, with WhatsApp e-receipts and reminders. The owners' directors and the management company both work in it.
+Rental management for **Block A and Block B (5 houses each)**, managed by **S & N Rental Management**.
+(Previously "Lacade Apartments". An existing Lacade database is used as it is and renamed on first start: nothing is lost.)
 
-- **Dashboard**: the estate as a picture (each house coloured by its rent status), rent collected, arrears, cash at hand, mobile money, cash at bank, available cash, expenses per block, retainers held, tenant satisfaction, charts.
-- **Rent till**: tap a house, type the amount (full or part payment), cash / mobile money / bank, save → e-receipt to send on WhatsApp, or download as a picture to print.
-- **Retainer on the first visit**: the first payment keeps one month's rent as the retainer (refundable), the rest pays rent. Rent 100,000 and a first payment of 300,000 → 100,000 retainer + 2 months paid. The reminder goes out 3 days before those 2 months end.
-- **Expense till**: Block A, Block B or Shared (split between the blocks), 12 kinds of expense, paid from cash at hand, mobile money or bank.
-- **Credit & arrears**: who owes and how late (ageing), part payments, tenants paid ahead, promises to pay, statements.
-- **WhatsApp reminders**: the list builds itself every day (3 days before, on the day, every 7 days while overdue). One tap opens WhatsApp with the message ready. Daily summary for each director. Notices to all tenants.
-- **Cash & bank**: banking (cash or mobile money → bank, with slip number), payouts to the owners, starting balances, every money movement.
-- **Block books**: each block's own owner statement per month: rent − its expenses − half of shared expenses − management fee = net to owners.
-- **Feedback & complaints**: QR codes (door stickers for every house) open WhatsApp with short questions, and a feedback form for tenants (`/#feedback-form`, no login). New → being worked on → resolved. Directors are notified.
-- **Import & export**: Excel template (empty or filled with everything), import with a preview. Importing the same file twice is safe.
-- No extra packages: Python standard library + SQLite only.
+## What it does
+- **Dashboard**: the estate as a picture (each house coloured by rent status), this month at a glance (rent collected, houses let, paid on time, tenant happiness), a 12-month rent record for every house, a 30-day rent calendar, "needs your attention" list, money charts, Block A vs Block B.
+- **Rent till** with e-receipts for WhatsApp and the POS printer. Every receipt says **S & N Rental Management**.
+- **Retainer rule**: the first payment keeps one month's rent as the retainer (refundable); the rest pays rent. Rent 100,000 and a first payment of 300,000 → 100,000 retainer + 2 months paid.
+- **Agreements**: draft a tenancy agreement for a new tenant. House, rent, retainer and the months the first payment covers fill in by themselves. Make a **PDF with the logo**, then send it to the tenant's WhatsApp (a private link) or share the PDF file itself from the phone. Mark it signed.
+- **Tenant Trust CV**: when a tenant leaves, a verified PDF: months lived, rent paid on time (e.g. 13/14), how the house was left, grade A–D, and a code + QR that any landlord can check at `/v/<code>`. Only with the tenant's consent.
+- **Homes & moves**: when a tenant gives notice, the house is listed for other tenants who want to move, with **no broker fee**.
+- **Split rent ("Rent now, pay small")**: the tenant pays in 2 parts; the funder pays the landlord the full rent now, so the block books get the whole month. The funder's name and fee are set in Setup.
+- **Repair evidence**: tenants photograph a leak or broken bulb in the Tenant corner. The photo is stamped with the house, time and GPS; the server adds its own time and a SHA-256 fingerprint. Staff can also take move-in / move-out condition photos.
+- **Voice reports**: the caretaker taps the microphone and speaks Luganda or English ("Olupya lwa A3 bali 50k"). The system writes it down, shows it in big letters, reads it back, and the report waits for a director or the company to approve it before it counts.
+- **Reminders** on WhatsApp (3 days before, on the day, every 7 days while overdue), email buttons for tenants with an email address, and phone notifications for staff while the app is open or in the background.
+- **Sign-out**: the app signs out by itself after 10 minutes without use (Setup), the server after 30 minutes, and no login lasts more than 12 hours. Sign out button at the top; a director can sign out every device at once (Setup).
+- Credit & arrears, expense till, cash & bank, block books, feedback, Excel import/export: as before.
+
+Users: directors, the management company, and the **caretaker** (voice reports only). Tenants use the **Tenant corner** with no login: `https://YOURNAME.pythonanywhere.com/#tenant`.
+
+## Your tenant list (keep it private)
+Your GitHub repository is public, so tenants' names and phone numbers are **not** in this code.
+They are in the separate file `SN_Rentals_tenant_list_PRIVATE.xlsx`. In the system: **Import & export → choose that file → Import now**.
+If the rent or move-in date is empty, the tenant is added as "confirm details" (no rent counted, no reminders) until you confirm them in Houses & tenants.
+Never upload that file to GitHub.
 
 ## Run on a computer
 ```
 python server.py            # real system   -> http://localhost:8107
 python server.py --demo     # practice copy -> http://localhost:8108  (fresh example data every start)
 ```
-Practice PINs: Director Robert **1111**, Director Aisha **2222**, Prime Estates (company) **3333**. Change them in Setup.
+Practice PINs: Director Robert **1111**, Director Aisha **2222**, S & N Rental Management **3333**, Caretaker **4444**. Change them in Setup.
+In an existing system the caretaker is added with **no PIN**: a director sets one in Setup before the caretaker can log in.
 
-Phones on the same WiFi open `http://<this computer's IP>:8107/` (the server prints the address when it starts).
-
-## Host on PythonAnywhere (so directors can use it from anywhere)
-1. Upload this repository (or `git clone` it) to `/home/YOURNAME/lacade-apartments`.
-2. Web tab → Add a new web app → Manual configuration → Python 3.10 or newer.
-3. WSGI configuration file:
+## PythonAnywhere
+WSGI configuration file (Web tab). The old `LACADE_DATA` name keeps working, so an existing setup needs no change:
 ```python
 import os, sys
-path = '/home/YOURNAME/lacade-apartments'
+path = '/home/YOURNAME/sn-rentals'          # or your existing folder, e.g. /home/lacadeapts/lacade-apartments
 if path not in sys.path:
     sys.path.insert(0, path)
-os.environ['LACADE_DATA'] = '/home/YOURNAME/lacade-data'
-os.environ['LACADE_DEMO'] = '0'          # '1' = practice copy
+os.environ['SN_DATA'] = '/home/YOURNAME/lacade-data'   # the folder that already holds your database
+os.environ['SN_DEMO'] = '0'
 os.environ['TZ'] = 'Africa/Kampala'
+# optional:
+# os.environ['SN_SUNBIRD_TOKEN'] = '...'    # Luganda speech-to-text for the caretaker (Sunbird AI)
+# os.environ['SN_SMTP_HOST'] = 'smtp.gmail.com'; os.environ['SN_SMTP_PORT'] = '587'
+# os.environ['SN_SMTP_USER'] = '...'; os.environ['SN_SMTP_PASS'] = '...'; os.environ['SN_SMTP_FROM'] = '...'
 from wsgi import application
 ```
-4. Reload. Tenants' feedback form: `https://YOURNAME.pythonanywhere.com/#feedback-form`
+Then **Reload**. Tokens and passwords go only in this WSGI file, never in GitHub.
 
-Update after changes: `cd ~/lacade-apartments && git fetch && git reset --hard @{u}`, then **Reload** on the Web tab.
-The database lives outside the code folder (`LACADE_DATA`), so updates never touch the data.
+Free PythonAnywhere accounts can only call websites on PythonAnywhere's allowlist. If Luganda speech-to-text says it cannot reach `api.sunbird.ai`, ask PythonAnywhere to add it (allowlist request form) or use a paid account. Everything else works on a free account.
 
-## Data and safety
-- Data: `data/lacade_apartments.db` (or the `LACADE_DATA` folder). A backup copy is made every day in `data/backups` (newest 60 kept) and before any "reset".
-- Logins: users pick their name and type their PIN; the server checks the PIN. 8 wrong PINs → 10 minutes wait.
-- Two people can record at the same time: the server keeps both entries. If two receipts get the same number at the same moment, the later one gets the next free number.
-- Nothing is ever deleted by the tills: receipts and expenses are **cancelled** (director only) and stay in the history.
+## Settings (environment variables)
+| Name | Meaning | Default |
+|---|---|---|
+| `SN_DATA` (or `LACADE_DATA`) | folder for the database | `./data` |
+| `SN_DEMO` (or `LACADE_DEMO`) | `1` = practice copy | `0` |
+| `SN_IDLE_MIN` | server signs out a device unused this long | 30 |
+| `SN_SESSION_HOURS` | longest a login lasts | 12 |
+| `SN_SUNBIRD_TOKEN` | Sunbird AI token for Luganda/English speech-to-text | off |
+| `SN_SMTP_HOST`, `SN_SMTP_PORT`, `SN_SMTP_USER`, `SN_SMTP_PASS`, `SN_SMTP_FROM` | email reminders | off |
 
-## WhatsApp
-Every receipt, reminder, statement and notice opens WhatsApp (wa.me) with the message written out; the person taps Send. Sending with no tap at all needs a WhatsApp Business API account (Meta) and a scheduled job; the messages and the daily list are already built for that step.
+## Good to know
+- WhatsApp: receipts, reminders, agreements and Trust CVs open WhatsApp with the message (and a private PDF link) ready; you tap Send. Sending with no tap needs a WhatsApp Business API account or an SMS gateway.
+- Phone notifications show while the app is open or in the background; when the app is fully closed they need a push service, which is not included.
+- Split rent with an outside financing company needs an agreement with that company first. Until then S & N Rental Management can fund plans itself.
+- The agreement terms are a plain-language starting template (edit them in Setup). Have a lawyer read them once.
+- Data: `data/sn_rentals.db` (or the existing `lacade_apartments.db`), a backup every day in `data/backups` (newest 60 kept). Photos, voice notes and PDFs are stored in the same database.
 
 ## Files
 ```
-server.py      the server (standard library only)
-wsgi.py        entry point for PythonAnywhere and other web hosts
-static/        the app: index.html, app.js, app.css, qr.js (QR codes, MIT), xlsx.js (Excel in and out), img/, fonts/ (Poppins, OFL)
+server.py      the server (Python standard library only)
+wsgi.py        entry point for PythonAnywhere
+static/        the app: index.html, app.js, app.css, pdf.js (PDF writer), qr.js (QR codes, MIT), xlsx.js (Excel), sw.js, img/, fonts/ (Poppins, OFL)
 ```

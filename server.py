@@ -1,45 +1,76 @@
 #!/usr/bin/env python3
 """
-LACADE APARTMENTS  -  apartment management system
-Rent till, expense till, tenants, credit & arrears, WhatsApp receipts and reminders,
-cash at hand / mobile money / bank, block books for Block A and Block B, tenant feedback.
+S & N RENTALS  -  rental management system (managed by S & N Rental Management)
+Rent till, expense till, tenants, agreements (PDF), Tenant Trust CV, credit & arrears, WhatsApp receipts
+and reminders, cash / mobile money / bank, block books for Block A and Block B, tenant corner
+(feedback, repair photos with time and GPS, split rent, homes available), voice reports from the caretaker.
 
   python server.py                 real system      http://localhost:8107
   python server.py --demo          practice copy    http://localhost:8108 (fresh example data every start)
 
-Directors and the management company open   http://<this computer>:8107/
-Tenants' feedback form                       http://<this computer>:8107/#feedback-form
+Staff open                    http://<this computer>:8107/
+Tenant corner (no login)      http://<this computer>:8107/#tenant
 
-Only the Python standard library is used. Data lives in data/lacade_apartments.db (SQLite).
+Only the Python standard library is used. Data lives in data/sn_rentals.db (SQLite).
+An existing data/lacade_apartments.db from the old Lacade version is used as it is, so nothing is lost.
 """
 import argparse
+import base64
 import datetime as dt
+import hashlib
+import html
 import json
 import mimetypes
 import os
+import re
 import secrets
+import smtplib
 import sqlite3
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
+APP = "snrentals"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
-GROUPS = ("core", "pay", "exp", "misc")
-MAX_BODY = 8 * 1024 * 1024
+GROUPS = ("core", "pay", "exp", "misc", "more")
+MAX_BODY = 12 * 1024 * 1024
 ARGS = None
 LOCK = threading.RLock()
-FAILS = {}  # ip -> [count, first_time] for PIN guessing
+FAILS = {}   # ip -> [count, first_time] for PIN guessing
+HITS = {}    # ip -> [count, day] for the tenant corner (no login)
+SESSION_HOURS = float(os.environ.get("SN_SESSION_HOURS") or 12)   # a login never lasts longer than this
+IDLE_MIN = float(os.environ.get("SN_IDLE_MIN") or 30)             # the server signs out a device unused for this long
+
+OLD_NAMES = {"Lacade Apartments": "S & N Rentals"}
+OLD_COMPANY = re.compile(r"prime\s*estates", re.I)
+
+
+def env(*names, default=""):
+    for n in names:
+        v = os.environ.get(n)
+        if v:
+            return v
+    return default
 
 
 # ---------------------------------------------------------------- database
-def db_path():
-    d = os.environ.get("LACADE_DATA") or os.path.join(HERE, "demo_data" if ARGS.demo else "data")
+def data_dir():
+    d = env("SN_DATA", "LACADE_DATA") or os.path.join(HERE, "demo_data" if ARGS.demo else "data")
     os.makedirs(d, exist_ok=True)
-    return os.path.join(d, "lacade_apartments.db")
+    return d
+
+
+def db_path():
+    d = data_dir()
+    old = os.path.join(d, "lacade_apartments.db")
+    return old if os.path.exists(old) else os.path.join(d, "sn_rentals.db")
 
 
 def conn():
@@ -54,6 +85,38 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS groups (name TEXT PRIMARY KEY, body TEXT, rev INTEGER)")
         c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user TEXT, created REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, kind TEXT, mime TEXT, name TEXT, data BLOB, meta TEXT, created REAL)")
+        c.execute("CREATE TABLE IF NOT EXISTS verify (code TEXT PRIMARY KEY, body TEXT, created REAL, revoked INTEGER DEFAULT 0)")
+        cols = [r[1] for r in c.execute("PRAGMA table_info(sessions)").fetchall()]
+        if "seen" not in cols:
+            c.execute("ALTER TABLE sessions ADD COLUMN seen REAL")
+        rebrand(c)
+
+
+def rebrand(c):
+    """Lacade Apartments -> S & N Rentals, Prime Estates -> S & N Rental Management, in an existing database."""
+    core = load_group(c, "core")
+    if not core:
+        return
+    s = core.setdefault("settings", {})
+    ch = False
+    if s.get("name") in OLD_NAMES:
+        s["name"] = OLD_NAMES[s["name"]]
+        ch = True
+    if s.get("tag") in ("Apartment Management System", None):
+        s["tag"] = "Rental Management System"
+        ch = True
+    if OLD_COMPANY.search(s.get("company") or ""):
+        s["company"] = "S & N Rental Management"
+        ch = True
+    for u in core.get("users", []):
+        if OLD_COMPANY.search(u.get("name") or ""):
+            u["name"] = "S & N Rental Management"
+            ch = True
+    if ch:
+        rev = get_rev(c) + 1
+        c.execute("INSERT OR REPLACE INTO groups VALUES ('core',?,?)", (json.dumps(core, separators=(",", ":")), rev))
+        c.execute("INSERT OR REPLACE INTO meta VALUES ('rev', ?)", (str(rev),))
 
 
 def get_rev(c):
@@ -66,18 +129,25 @@ def load_group(c, g):
     return json.loads(r[0]) if r else None
 
 
+def put_group(c, g, body):
+    rev = get_rev(c) + 1
+    c.execute("INSERT OR REPLACE INTO groups VALUES (?,?,?)", (g, json.dumps(body, separators=(",", ":")), rev))
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('rev', ?)", (str(rev),))
+    return rev
+
+
 def make_backup(tag):
     """A full copy of the database in data/backups. Keeps the newest 60."""
     if not os.path.exists(db_path()):
         return None
     folder = os.path.join(os.path.dirname(db_path()), "backups")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, f"lacade_{tag}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
+    path = os.path.join(folder, f"snrentals_{tag}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
     src, dst = sqlite3.connect(db_path()), sqlite3.connect(path)
     src.backup(dst)
     dst.close()
     src.close()
-    old = sorted(f for f in os.listdir(folder) if f.startswith("lacade_"))
+    old = sorted(f for f in os.listdir(folder) if f.startswith(("snrentals_", "lacade_")))
     for f in old[:-60]:
         try:
             os.remove(os.path.join(folder, f))
@@ -97,10 +167,27 @@ def daily_backup(c):
         make_backup("daily")
 
 
+def save_file(c, kind, mime, name, data, meta=None):
+    fid = secrets.token_urlsafe(18)
+    c.execute("INSERT INTO files VALUES (?,?,?,?,?,?,?)", (fid, kind, mime, name, sqlite3.Binary(data), json.dumps(meta or {}), time.time()))
+    return fid
+
+
+def b64(s, limit):
+    if not isinstance(s, str) or not s:
+        raise ValueError("No file came with the request.")
+    if "," in s[:100] and s.startswith("data:"):
+        s = s.split(",", 1)[1]
+    raw = base64.b64decode(s)
+    if len(raw) > limit:
+        raise ValueError("The file is too big.")
+    return raw
+
+
 # ---------------------------------------------------------------- merging
 def merge_list(old, new):
     """Union by id: rows from this device replace the same rows on the server; rows only on the server stay.
-    So the director and the company can enter payments at the same time without losing either."""
+    So a director and the company can enter payments at the same time without losing either."""
     if not isinstance(old, list) or not isinstance(new, list):
         return new
     if not all(isinstance(x, dict) and "id" in x for x in new) or not all(isinstance(x, dict) and "id" in x for x in old):
@@ -151,21 +238,98 @@ def fix_receipt_numbers(core, pay):
         core.setdefault("seq", {})["rcpt"] = max(core.get("seq", {}).get("rcpt", 0), top)
 
 
+def listings(core, more):
+    """Houses free now or soon (a tenant gave notice). No tenant names: this is public."""
+    out = []
+    if not core:
+        return out
+    active = {t.get("house"): t for t in core.get("tenants", []) if t.get("status") == "active"}
+    for h in core.get("houses", []):
+        t = active.get(h.get("id"))
+        n = (t or {}).get("notice") or {}
+        if not t:
+            out.append({"house": h.get("id"), "block": h.get("block"), "type": h.get("type"), "rent": h.get("rent"), "from": dt.date.today().isoformat(), "now": True})
+        elif n.get("moveOut"):
+            out.append({"house": h.get("id"), "block": h.get("block"), "type": h.get("type"), "rent": h.get("rent"), "from": n.get("moveOut"), "now": False})
+    return out
+
+
+# ---------------------------------------------------------------- speech, email
+def sunbird_transcribe(audio, mime, lang):
+    """Luganda / English speech to text with Sunbird AI (Kampala). Needs SN_SUNBIRD_TOKEN."""
+    token = env("SN_SUNBIRD_TOKEN")
+    if not token:
+        return None, "Speech-to-text is not switched on (no SN_SUNBIRD_TOKEN on the server)."
+    url = env("SN_SUNBIRD_URL", default="https://api.sunbird.ai/tasks/audio/transcriptions")
+    bnd = "----snrentals" + secrets.token_hex(8)
+    ext = "wav" if "wav" in mime else "webm" if "webm" in mime else "m4a" if "mp4" in mime else "ogg"
+    parts = [f"--{bnd}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n".encode(),
+             f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.{ext}\"\r\nContent-Type: {mime}\r\n\r\n".encode(), audio, f"\r\n--{bnd}--\r\n".encode()]
+    req = urllib.request.Request(url, data=b"".join(parts), method="POST", headers={"Authorization": "Bearer " + token, "Accept": "application/json", "Content-Type": "multipart/form-data; boundary=" + bnd})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return None, f"Sunbird answered {e.code}: {e.read()[:200].decode('utf-8', 'replace')}"
+    except Exception as e:  # noqa: BLE001
+        return None, "Could not reach Sunbird AI: " + str(e)[:160] + " (on a free PythonAnywhere account, api.sunbird.ai must be on the allowlist)."
+    text = j.get("audio_transcription") or j.get("text") or j.get("transcription") or ""
+    if isinstance(text, dict):
+        text = text.get("text", "")
+    return str(text).strip(), None
+
+
+def smtp_ready():
+    return bool(env("SN_SMTP_HOST") and env("SN_SMTP_FROM"))
+
+
+def send_email(to, subject, text):
+    msg = EmailMessage()
+    msg["From"] = env("SN_SMTP_FROM")
+    msg["To"] = ", ".join(to)
+    msg["Subject"] = subject
+    msg.set_content(text)
+    port = int(env("SN_SMTP_PORT", default="587"))
+    if port == 465:
+        s = smtplib.SMTP_SSL(env("SN_SMTP_HOST"), port, timeout=30)
+    else:
+        s = smtplib.SMTP(env("SN_SMTP_HOST"), port, timeout=30)
+        s.starttls()
+    try:
+        if env("SN_SMTP_USER"):
+            s.login(env("SN_SMTP_USER"), env("SN_SMTP_PASS"))
+        s.send_message(msg)
+    finally:
+        s.quit()
+
+
 # ---------------------------------------------------------------- http
+LOGO = ('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><circle cx="32" cy="32" r="31" fill="#062b2e"/>'
+        '<circle cx="32" cy="32" r="27.5" fill="none" stroke="#84cc16" stroke-width="2"/><rect x="39" y="16" width="5" height="9" rx="1" fill="#f2701d"/>'
+        '<path d="M13 31L32 15.5 51 31" fill="none" stroke="#84cc16" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<text x="32" y="47.5" text-anchor="middle" font-family="Poppins,Arial,Helvetica,sans-serif" font-size="15" font-weight="800" fill="#fff">S&amp;N</text>'
+        '<rect x="24" y="51" width="16" height="2.6" rx="1.3" fill="#f2701d"/></svg>')
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LacadeApartments/" + VERSION
+    server_version = "SNRentals/" + VERSION
 
     def log_message(self, fmt, *a):
         pass
 
-    def send_json(self, obj, code=200):
-        b = json.dumps(obj, separators=(",", ":")).encode()
+    def send_bytes(self, b, ctype, code=200, cache="no-store", extra=None):
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
         self.send_header("Content-Length", str(len(b)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(b)
+
+    def send_json(self, obj, code=200):
+        self.send_bytes(json.dumps(obj, separators=(",", ":")).encode(), "application/json", code)
 
     def err(self, msg, code=400):
         self.send_json({"error": msg}, code)
@@ -180,53 +344,93 @@ class Handler(BaseHTTPRequestHandler):
         tok = self.headers.get("X-Token") or ""
         if not tok:
             return None
+        now = time.time()
         with conn() as c:
-            r = c.execute("SELECT user, created FROM sessions WHERE token=?", (tok,)).fetchone()
-        if not r or time.time() - r[1] > 60 * 86400:
-            return None
-        return json.loads(r[0])
+            r = c.execute("SELECT user, created, seen FROM sessions WHERE token=?", (tok,)).fetchone()
+            if not r:
+                return None
+            seen = r["seen"] or r["created"]
+            if now - r["created"] > SESSION_HOURS * 3600 or now - seen > IDLE_MIN * 60:
+                c.execute("DELETE FROM sessions WHERE token=?", (tok,))
+                return None
+            if now - seen > 20:
+                c.execute("UPDATE sessions SET seen=? WHERE token=?", (now, tok))
+        return json.loads(r["user"])
 
     def client_ip(self):
         return (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or (self.client_address[0] if getattr(self, "client_address", None) else "?")
 
-    # ---- static files
+    # ---- GET
     def do_GET(self):
         u = urlparse(self.path)
         p = u.path
-        if p.startswith("/api/"):
-            try:
+        try:
+            if p.startswith("/api/"):
                 return self.api_get(p, parse_qs(u.query))
-            except Exception as e:  # noqa: BLE001
-                return self.err("Server error: " + str(e), 500)
-        f = "index.html" if p in ("/", "", "/index.html", "/feedback") else p.lstrip("/")
+            if p.startswith("/f/"):
+                return self.get_file(p)
+            if p.startswith("/v/"):
+                return self.verify_page(p[3:].strip("/"))
+        except Exception as e:  # noqa: BLE001
+            return self.err("Server error: " + str(e), 500)
+        f = "index.html" if p in ("/", "", "/index.html", "/feedback", "/tenant") else p.lstrip("/")
         full = os.path.normpath(os.path.join(STATIC, f))
         if not full.startswith(STATIC) or not os.path.isfile(full):
-            self.send_response(404)
-            self.end_headers()
-            return
+            return self.send_bytes(b"Not found", "text/plain", 404)
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
         if full.endswith(".webmanifest"):
             ctype = "application/manifest+json"
         with open(full, "rb") as fh:
             b = fh.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") or ctype.endswith("javascript") else ""))
-        self.send_header("Cache-Control", "public, max-age=604800" if "/img/" in full or "/fonts/" in full else "no-store, must-revalidate")
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        self.send_bytes(b, ctype + ("; charset=utf-8" if ctype.startswith("text/") or ctype.endswith("javascript") else ""),
+                        cache="public, max-age=604800" if "/img/" in full or "/fonts/" in full else "no-store, must-revalidate")
+
+    def get_file(self, p):
+        fid = p[3:].split("/")[0]
+        with conn() as c:
+            r = c.execute("SELECT mime, name, data FROM files WHERE id=?", (fid,)).fetchone()
+        if not r:
+            return self.send_bytes(b"This file is no longer available.", "text/plain; charset=utf-8", 404)
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", r["name"] or "file")
+        self.send_bytes(bytes(r["data"]), r["mime"], cache="private, max-age=86400", extra={"Content-Disposition": f'inline; filename="{name}"'})
+
+    def verify_page(self, code):
+        code = re.sub(r"[^A-Z0-9-]", "", code.upper())[:20]
+        with conn() as c:
+            r = c.execute("SELECT body, created, revoked FROM verify WHERE code=?", (code,)).fetchone()
+            core = load_group(c, "core") or {}
+        s = core.get("settings", {})
+        e = html.escape
+        if not r or r["revoked"]:
+            ok, rows, title = False, "", "Not found"
+        else:
+            d = json.loads(r["body"])
+            ok, title = True, "Verified rental record"
+            rows = "".join(f"<tr><th>{e(k)}</th><td>{e(str(v))}</td></tr>" for k, v in d.get("rows", []))
+        page = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(title)} · {e(s.get('name', 'S & N Rentals'))}</title>
+<style>body{{margin:0;font:16px/1.5 system-ui,Segoe UI,Arial,sans-serif;background:#eef3f2;color:#0b1d22}}.hd{{background:#062b2e;color:#fff;padding:22px;display:flex;gap:14px;align-items:center}}
+.hd b{{font-size:22px}}.hd small{{display:block;color:#9fd8cf}}main{{max-width:640px;margin:20px auto;padding:0 16px}}.card{{background:#fff;border-radius:18px;padding:20px;box-shadow:0 8px 28px rgba(6,43,46,.1)}}
+.ok{{display:inline-block;padding:6px 14px;border-radius:99px;font-weight:700;background:{'#dcfce7' if ok else '#fee2e2'};color:{'#166534' if ok else '#991b1b'}}}
+table{{width:100%;border-collapse:collapse;margin-top:12px}}th{{text-align:left;color:#566d72;font-weight:600;padding:8px 6px;border-bottom:1px solid #e3ecea;width:45%}}td{{padding:8px 6px;border-bottom:1px solid #e3ecea;font-weight:600}}p.m{{color:#566d72;font-size:13px}}</style></head>
+<body><div class="hd">{LOGO}<div><b>{e(s.get('name', 'S & N Rentals'))}</b><small>{e(s.get('company', 'S & N Rental Management'))} · Tenant Trust CV check</small></div></div>
+<main><div class="card"><span class="ok">{'✔ Valid record' if ok else '✖ No valid record with this code'}</span><h2 style="margin:12px 0 0">Code {e(code)}</h2>
+{f'<table>{rows}</table><p class="m">Issued {dt.datetime.fromtimestamp(r["created"]).strftime("%d %b %Y")} by {e(s.get("company", ""))}. The tenant agreed to share this record. Office: {e(s.get("office", ""))}.</p>' if ok else '<p>Check the code on the PDF, or ask the issuer to confirm.</p>'}
+</div></main></body></html>"""
+        self.send_bytes(page.encode(), "text/html; charset=utf-8")
 
     def api_get(self, p, q):
-        if p == "/api/info":  # public: what the login screen and the tenants' form need, never PINs or money
+        if p == "/api/info":  # public: what the login screen and the tenant corner need, never PINs or money
             with conn() as c:
                 core = load_group(c, "core")
-            info = {"app": "lacade", "version": VERSION, "demo": bool(ARGS.demo), "empty": core is None,
-                    "lan": [f"http://{ip}:{ARGS.port}/" for ip in lan_ips()] if ARGS.port else []}
+                more = load_group(c, "more")
+            info = {"app": APP, "version": VERSION, "demo": bool(ARGS.demo), "empty": core is None, "smtp": smtp_ready(), "stt": bool(env("SN_SUNBIRD_TOKEN")),
+                    "idleMin": IDLE_MIN, "lan": [f"http://{ip}:{ARGS.port}/" for ip in lan_ips()] if ARGS.port else []}
             if core:
                 s = core.get("settings", {})
-                info["settings"] = {k: s.get(k) for k in ("name", "tag", "company", "currency", "cc", "office", "receiptNote", "retMonths", "remindBefore", "repeatEvery", "fee")}
+                info["settings"] = {k: s.get(k) for k in ("name", "tag", "company", "currency", "cc", "office", "address", "receiptNote", "retMonths", "remindBefore", "repeatEvery", "fee", "splitPartner", "splitFee", "splitDays", "idleMin", "voiceLang")}
                 info["users"] = [{"id": u.get("id"), "name": u.get("name"), "role": u.get("role")} for u in core.get("users", [])]
                 info["houses"] = [{"id": h.get("id"), "block": h.get("block"), "type": h.get("type"), "rent": h.get("rent")} for h in core.get("houses", [])]
+                info["listings"] = listings(core, more)
             return self.send_json(info)
         if p == "/api/state":
             if not self.me():
@@ -240,6 +444,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "version": VERSION})
         return self.err("Unknown address", 404)
 
+    # ---- POST
     def do_POST(self):
         p = urlparse(self.path).path
         try:
@@ -253,12 +458,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self.save_state(b)
             if p == "/api/feedback":
                 return self.feedback(b)
+            if p == "/api/tenant":
+                return self.tenant_corner(b)
             if p == "/api/logout":
                 with conn() as c:
                     c.execute("DELETE FROM sessions WHERE token=?", (self.headers.get("X-Token") or "",))
                 return self.send_json({"ok": True})
+            u = self.me()
+            if not u:
+                return self.err("Please log in again.", 401)
+            if p == "/api/logout-all":
+                if u.get("role") != "director":
+                    return self.err("Only a director can do this.", 403)
+                with conn() as c:
+                    n = c.execute("DELETE FROM sessions").rowcount
+                return self.send_json({"ok": True, "signedOut": n})
+            if p == "/api/file":
+                return self.upload(b, u)
+            if p == "/api/voice":
+                return self.voice(b, u)
+            if p == "/api/verify":
+                return self.make_verify(b, u)
+            if p == "/api/email":
+                return self.email(b)
         except ValueError as e:
             return self.err(str(e))
+        except Exception as e:  # noqa: BLE001
+            return self.err("Server error: " + str(e), 500)
         return self.err("Unknown address", 404)
 
     def login(self, b):
@@ -277,9 +503,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.err("Wrong PIN. Try again.", 403)
             FAILS.pop(ip, None)
             tok = secrets.token_urlsafe(24)
-            c.execute("INSERT INTO sessions VALUES (?,?,?)", (tok, json.dumps({"id": u["id"], "name": u.get("name"), "role": u.get("role")}), time.time()))
-            c.execute("DELETE FROM sessions WHERE created < ?", (time.time() - 60 * 86400,))
-        return self.send_json({"token": tok, "user": u["id"]})
+            now = time.time()
+            c.execute("INSERT INTO sessions (token, user, created, seen) VALUES (?,?,?,?)", (tok, json.dumps({"id": u["id"], "name": u.get("name"), "role": u.get("role")}), now, now))
+            c.execute("DELETE FROM sessions WHERE created < ?", (now - SESSION_HOURS * 3600,))
+        return self.send_json({"token": tok, "user": u["id"], "hours": SESSION_HOURS, "idleMin": IDLE_MIN})
 
     def save_state(self, b):
         groups = b.get("groups") or {}
@@ -309,18 +536,30 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("INSERT OR REPLACE INTO meta VALUES ('rev', ?)", (str(rev),))
         return self.send_json({"rev": rev, "groups": {g: json.dumps(cur[g], separators=(",", ":")) for g in touched if cur[g] is not None}})
 
+    def limit(self, n=40):
+        ip, day = self.client_ip(), dt.date.today().isoformat()
+        h = HITS.get(ip)
+        if not h or h[1] != day:
+            HITS[ip] = [1, day]
+            return
+        h[0] += 1
+        if h[0] > n:
+            raise ValueError("Too many messages from this phone today. Please call or WhatsApp the office.")
+
+    @staticmethod
+    def score(v):
+        try:
+            return max(0, min(5, int(v)))
+        except (TypeError, ValueError):
+            return 0
+
     def feedback(self, b):
         """Tenants' feedback form: no login. It lands in the directors' list and notifications."""
+        self.limit()
         msg = str(b.get("msg") or "").strip()[:1500]
         if not msg:
             raise ValueError("Please write your message.")
         typ = b.get("type") if b.get("type") in ("Complaint", "Repair request", "Suggestion", "Praise") else "Complaint"
-
-        def score(v):
-            try:
-                return max(0, min(5, int(v)))
-            except (TypeError, ValueError):
-                return 0
         with LOCK, conn() as c:
             core = load_group(c, "core")
             if not core:
@@ -331,15 +570,111 @@ class Handler(BaseHTTPRequestHandler):
             fid = "w" + secrets.token_hex(5)
             sc = b.get("scores") or {}
             item = {"id": fid, "date": dt.date.today().isoformat(), "house": house, "name": str(b.get("name") or "").strip()[:80], "type": typ,
-                    "rating": score(b.get("rating")) or 3, "scores": {k: score(sc.get(k)) for k in ("water", "security", "clean", "repairs")},
+                    "rating": self.score(b.get("rating")) or 3, "scores": {k: self.score(sc.get(k)) for k in ("water", "security", "clean", "repairs")},
                     "msg": msg, "status": "resolved" if typ == "Praise" else "new", "via": "Tenant form"}
             misc.setdefault("feedback", []).append(item)
             misc.setdefault("notes", []).insert(0, {"id": "n" + fid, "ts": int(time.time() * 1000), "kind": "fb", "read": False,
                                                      "text": f"New {typ.lower()} from {house or 'a tenant'}{' (' + item['name'] + ')' if item['name'] else ''}: {msg[:200]}"})
-            rev = get_rev(c) + 1
-            c.execute("INSERT OR REPLACE INTO groups VALUES ('misc',?,?)", (json.dumps(misc, separators=(",", ":")), rev))
-            c.execute("INSERT OR REPLACE INTO meta VALUES ('rev', ?)", (str(rev),))
+            put_group(c, "misc", misc)
         return self.send_json({"ok": True})
+
+    def tenant_corner(self, b):
+        """Tenant corner (no login): repair with photo + time + GPS, split my rent, notice to move out, interest in a home."""
+        self.limit()
+        kind = b.get("kind")
+        if kind not in ("repair", "split", "notice", "interest"):
+            raise ValueError("Unknown request.")
+        name = str(b.get("name") or "").strip()[:80]
+        phone = re.sub(r"[^\d+ ]", "", str(b.get("phone") or ""))[:20]
+        msg = str(b.get("msg") or "").strip()[:1500]
+        now = time.time()
+        with LOCK, conn() as c:
+            core = load_group(c, "core")
+            if not core:
+                raise ValueError("The system is not set up yet.")
+            houses = {h.get("id") for h in core.get("houses", [])}
+            house = b.get("house") if b.get("house") in houses else ""
+            want = b.get("want") if b.get("want") in houses else ""
+            misc = load_group(c, "misc") or {"feedback": [], "notes": [], "reminders": {}, "meta": {}}
+            more = load_group(c, "more") or {}
+            rid = "w" + secrets.token_hex(5)
+            note = ""
+            if kind == "repair":
+                if not msg and not b.get("photo"):
+                    raise ValueError("Describe the problem or add a photo.")
+                ev = None
+                if b.get("photo"):
+                    raw = b64(b["photo"], 3 * 1024 * 1024)
+                    mime = b.get("mime") if b.get("mime") in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
+                    g = b.get("gps") if isinstance(b.get("gps"), dict) else None
+                    if g:
+                        g = {k: round(float(g.get(k)), 6) for k in ("lat", "lng", "acc") if isinstance(g.get(k), (int, float))}
+                    meta = {"house": house, "gps": g, "device": str(b.get("devTime") or "")[:40], "server": dt.datetime.now().isoformat(timespec="seconds"), "sha256": hashlib.sha256(raw).hexdigest()}
+                    fid = save_file(c, "evidence", mime, f"repair-{house or 'house'}-{dt.date.today().isoformat()}.jpg", raw, meta)
+                    ev = dict(meta, file=fid, url="/f/" + fid)
+                item = {"id": rid, "date": dt.date.today().isoformat(), "house": house, "name": name, "type": "Repair request", "rating": 3,
+                        "scores": {"water": 0, "security": 0, "clean": 0, "repairs": 0}, "msg": msg or "(photo only)", "status": "new", "via": "Tenant corner" + (" · photo" if ev else ""), "ev": ev, "phone": phone}
+                misc.setdefault("feedback", []).append(item)
+                note = f"Repair reported for {house or 'a house'}{' with a time-stamped photo' if ev else ''}: {(msg or '')[:160]}"
+            else:
+                req = {"id": rid, "kind": kind, "date": dt.date.today().isoformat(), "ts": int(now * 1000), "house": house, "want": want, "name": name, "phone": phone, "msg": msg, "status": "new",
+                       "moveOut": str(b.get("moveOut") or "")[:10]}
+                if kind == "interest":
+                    more.setdefault("interest", []).append(req)
+                    note = f"{name or 'A tenant'}{' (' + house + ')' if house else ''} is interested in moving to {want}. No broker fee."
+                else:
+                    more.setdefault("requests", []).append(req)
+                    note = (f"{house or 'A tenant'} ({name}) asks to split rent into 2 payments." if kind == "split"
+                            else f"{house or 'A tenant'} ({name}) gives notice to move out on {req['moveOut'] or 'a date to agree'}.")
+                put_group(c, "more", more)
+            misc.setdefault("notes", []).insert(0, {"id": "n" + rid, "ts": int(now * 1000), "kind": "fb" if kind == "repair" else "ten", "read": False, "text": note})
+            put_group(c, "misc", misc)
+        return self.send_json({"ok": True, "id": rid})
+
+    def upload(self, b, u):
+        raw = b64(b.get("data"), 8 * 1024 * 1024)
+        mime = str(b.get("mime") or "application/octet-stream")[:60]
+        if not re.match(r"^(image/(jpeg|png|webp)|application/pdf|audio/[a-z0-9.+-]+)$", mime):
+            raise ValueError("That kind of file is not accepted.")
+        meta = b.get("meta") if isinstance(b.get("meta"), dict) else {}
+        meta.update({"by": u.get("name"), "server": dt.datetime.now().isoformat(timespec="seconds"), "sha256": hashlib.sha256(raw).hexdigest()})
+        with conn() as c:
+            fid = save_file(c, str(b.get("kind") or "file")[:20], mime, str(b.get("name") or "file")[:80], raw, meta)
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(b.get("name") or "file"))
+        return self.send_json({"id": fid, "url": f"/f/{fid}/{name}", "meta": meta})
+
+    def voice(self, b, u):
+        raw = b64(b.get("data"), 6 * 1024 * 1024)
+        mime = str(b.get("mime") or "audio/wav")[:40]
+        with conn() as c:
+            fid = save_file(c, "voice", mime, "voice.wav", raw, {"by": u.get("name"), "server": dt.datetime.now().isoformat(timespec="seconds")})
+        text, problem = sunbird_transcribe(raw, mime, str(b.get("lang") or "lug")[:5])
+        return self.send_json({"id": fid, "url": "/f/" + fid, "text": text, "problem": problem})
+
+    def make_verify(self, b, u):
+        rows = b.get("rows")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("Nothing to verify.")
+        rows = [[str(k)[:60], str(v)[:120]] for k, v in rows[:20]]
+        with conn() as c:
+            for _ in range(5):
+                code = "SN-" + "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(4)) + "-" + "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(4))
+                if not c.execute("SELECT 1 FROM verify WHERE code=?", (code,)).fetchone():
+                    break
+            c.execute("INSERT INTO verify (code, body, created) VALUES (?,?,?)", (code, json.dumps({"rows": rows, "by": u.get("name")}), time.time()))
+        return self.send_json({"code": code, "url": "/v/" + code})
+
+    def email(self, b):
+        if not smtp_ready():
+            raise ValueError("Email is not set up on the server (SN_SMTP_HOST and SN_SMTP_FROM).")
+        to = [x for x in (b.get("to") or []) if isinstance(x, str) and "@" in x][:30]
+        if not to:
+            raise ValueError("No email address.")
+        try:
+            send_email(to, str(b.get("subject") or "S & N Rentals")[:150], str(b.get("text") or "")[:8000])
+        except Exception as e:  # noqa: BLE001
+            raise ValueError("Email was not sent: " + str(e)[:200])
+        return self.send_json({"ok": True, "sent": len(to)})
 
 
 # ---------------------------------------------------------------- start
@@ -372,24 +707,25 @@ def main():
     if not ARGS.port:
         ARGS.port = 8108 if ARGS.demo else 8107
     if ARGS.demo:  # the practice copy starts fresh every time, so "today" is always today
-        p = os.environ.get("LACADE_DATA") or os.path.join(HERE, "demo_data")
-        dbf = os.path.join(p, "lacade_apartments.db")
-        for x in (dbf, dbf + "-wal", dbf + "-shm"):
-            if os.path.exists(x):
-                os.remove(x)
+        p = env("SN_DATA", "LACADE_DATA") or os.path.join(HERE, "demo_data")
+        for base in ("sn_rentals.db", "lacade_apartments.db"):
+            dbf = os.path.join(p, base)
+            for x in (dbf, dbf + "-wal", dbf + "-shm"):
+                if os.path.exists(x):
+                    os.remove(x)
     init_db()
     try:
         srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
     except OSError:
         print()
-        print(f"  Lacade Apartments is ALREADY RUNNING on port {ARGS.port} (maybe an older copy).")
-        print("  Close every black 'Lacade Apartments' window (or restart the computer), then start again.")
+        print(f"  S & N Rentals is ALREADY RUNNING on port {ARGS.port} (maybe an older copy).")
+        print("  Close every black 'S & N Rentals' or 'Lacade' window (or restart the computer), then start again.")
         print()
         sys.exit(1)
-    print(f"Lacade Apartments {VERSION} {'PRACTICE COPY ' if ARGS.demo else ''}is running. Keep this window open.")
+    print(f"S & N Rentals {VERSION} {'PRACTICE COPY ' if ARGS.demo else ''}is running. Keep this window open.")
     print(f"  On this computer:        http://localhost:{ARGS.port}/")
     for ip in lan_ips():
-        print(f"  Phones on the same WiFi: http://{ip}:{ARGS.port}/      Tenants' form: http://{ip}:{ARGS.port}/#feedback-form")
+        print(f"  Phones on the same WiFi: http://{ip}:{ARGS.port}/      Tenant corner: http://{ip}:{ARGS.port}/#tenant")
     print(f"  Data: {db_path()}")
     if ARGS.open:
         import webbrowser
