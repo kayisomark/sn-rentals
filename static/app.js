@@ -25,6 +25,7 @@ const sum = (a, f) => a.reduce((t, x) => t + (f ? f(x) : x), 0);
 const phoneDigits = (p) => { let d = String(p || '').replace(/\D/g, ''); if (!d) return ''; if (d.startsWith('0')) d = (S.settings.cc || '256') + d.slice(1); else if (d.length <= 9) d = (S.settings.cc || '256') + d; return d; };
 const waLink = (phone, text) => 'https://wa.me/' + phoneDigits(phone) + '?text=' + encodeURIComponent(text);
 const ICON = {
+  pen: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
   dash: 'M3 13h8V3H3zM13 21h8V11h-8zM3 21h8v-6H3zM13 3v6h8V3z', till: 'M4 7h16v13H4zM8 7V4h8v3M8 12h3M8 16h3M14 12h2M14 16h2', exp: 'M12 3v18M17 7.5C17 5.6 14.8 4.5 12 4.5S7 5.6 7 7.5s2 2.8 5 3.5 5 1.6 5 3.5-2.2 3-5 3-5-1.1-5-3',
   ten: 'M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M22 20v-2a4 4 0 0 0-3-3.9M16 2.1a4 4 0 0 1 0 7.8', credit: 'M2 6h20v12H2zM2 10h20M6 15h4', bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
   wa: 'M3 21l1.6-4.7A8.5 8.5 0 1 1 7.8 19.6zM8.5 9.5c.5 2.5 3 5 5.5 5.5l1.2-1.4 2 .9-.5 1.9c-4 .3-9.5-5-9-9l1.8-.5 1 2z', bank: 'M3 21h18M4 10h16M5 10v8M9.5 10v8M14.5 10v8M19 10v8M12 3l9 5H3z', blk: 'M3 21V8l6-4 6 4v13M15 21V11h6v10M7 10h4M7 14h4M7 18h4', fb: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM8 9h8M8 13h5',
@@ -301,7 +302,7 @@ function dailyCheck() {
 
 /* ================= router & shell ================= */
 const ROUTES = [
-  { h: 'dashboard', n: 'Dashboard', ic: 'dash', f: vDash, sec: 0 }, { h: 'rent-till', n: 'Rent till', ic: 'till', f: vRentTill, sec: 0 }, { h: 'expense-till', n: 'Expense till', ic: 'exp', f: vExpTill, sec: 0 },
+  { h: 'dashboard', n: 'Dashboard', ic: 'dash', f: vDash, sec: 0 }, { h: 'notepad', n: 'My notepad', ic: 'pen', f: vNotepad, sec: 0, dir: true, cnt: () => npDueCount() }, { h: 'rent-till', n: 'Rent till', ic: 'till', f: vRentTill, sec: 0 }, { h: 'expense-till', n: 'Expense till', ic: 'exp', f: vExpTill, sec: 0 },
   { h: 'voice', n: 'Voice reports', ic: 'mic', f: vVoice, sec: 0, care: true, cnt: () => (isCare() ? 0 : S.voice.filter((v) => v.status === 'pending').length) },
   { h: 'tenants', n: 'Houses & tenants', ic: 'ten', f: vTenants, sec: 1, cnt: () => S.tenants.filter((t) => t.status === 'active' && t.pending).length }, { h: 'agreements', n: 'Agreements', ic: 'doc', f: vAgreements, sec: 1, cnt: () => S.agreements.filter((a) => a.status === 'draft').length },
   { h: 'credit', n: 'Credit & arrears', ic: 'credit', f: vCredit, sec: 1, cnt: () => tenantsActive().filter((t) => acct(t).owed > 0 && acct(t).dd <= 0).length },
@@ -427,6 +428,7 @@ function vDash() {
   ${kpi('k7', 'Monthly rent roll', money(exp), `occupancy ${Math.round(occ / units * 100)}% · ${units - occ} vacant`, 'home')}
   ${kpi('k8', 'Retainers held', money(retHeld), `tenants paid ahead ${money(credits)}`, 'shield')}
   ${kpi('k5', 'Tenant satisfaction', sat ? sat.toFixed(1) + ' / 5' : '—', `${fbN} new complaint${fbN === 1 ? '' : 's'} to work on`, 'star')}</div>
+  ${isDir() ? npDashCard() : ''}
   ${glance(act)}
   <div class="grid">${attention()}
   <div class="card s7"><div class="hd"><h3>Rent record · last 12 months</h3><span class="sp"></span><a class="btn sm" href="#trust">${ic('cv')}Trust CVs</a></div>${heatmap()}</div>
@@ -1449,7 +1451,7 @@ function checkIdle() {
   if (left <= 60000) { let b = $('#idleBar'); if (!b) { idleOn = true; b = document.createElement('div'); b.id = 'idleBar'; b.className = 'idlebar'; b.innerHTML = `${ic('clock')}<span>No activity: signing out in <b id="idleS"></b> s</span><button class="btn sm l">Stay signed in</button>`; document.body.appendChild(b); } $('#idleS').textContent = Math.ceil(left / 1000); }
 }
 function signOut(msg) {
-  ME = null; try { sessionStorage.removeItem('lacade-me'); sessionStorage.removeItem('lacade-token'); sessionStorage.removeItem('sn-last'); } catch (e) {}
+  npReset(); ME = null; try { sessionStorage.removeItem('lacade-me'); sessionStorage.removeItem('lacade-token'); sessionStorage.removeItem('sn-last'); } catch (e) {}
   if (MODE === 'server') { api('/api/logout', {}).catch(() => {}); TOKEN = null; } const b = $('#idleBar'); if (b) b.remove(); closeModal(); lastRoute = null; renderLogin(); if (msg) { const e = $('#lerr'); if (e) e.textContent = msg; }
 }
 let seenNotes = null, swReg = null;
@@ -1522,7 +1524,7 @@ function keypad() {
   $$('[data-q]').forEach((b) => (b.onclick = () => { tillAmt = b.dataset.q; rerender(); }));
 }
 function bindPage() {
-  const P = $('#page'); bindCommon(P);
+  const P = $('#page'); bindCommon(P); npBind(route);
   $$('.u', P).forEach((g) => g.addEventListener('click', () => { const t = houseTenant(g.dataset.h); if (t) statement(t); else { tillSel = null; tenantForm(null, g.dataset.h); } }));
   if (route === 'rent-till') {
     $$('[data-house]').forEach((b) => (b.onclick = () => { const h = b.dataset.house; if (!houseTenant(h)) { tenantForm(null, h); return; } if (houseTenant(h).pending) { toast('Confirm the rent and move-in date first.'); tenantForm(houseTenant(h)); return; } if (tillSel !== h) tillAmt = ''; tillSel = h; rerender(); if (innerWidth < 1100) $('.pad').scrollIntoView({ behavior: 'smooth', block: 'start' }); }));
@@ -1574,6 +1576,8 @@ function bindPage() {
 window.addEventListener('hashchange', () => { if (S) rerender(); });
 document.addEventListener('click', (e) => { const g = e.target.closest('[data-go]'); if (g) { e.preventDefault(); go(g.dataset.go); } });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+/* read-only bridge for the director's notepad (notepad.js) */
+window.SNAPP = Object.freeze({ get S() { return S; }, get ME() { return ME; }, get MODE() { return MODE; }, get DB() { return DB; }, get swReg() { return swReg; }, api, toast, houseTenant, statement, renderNavCounts });
 (async () => {
 if (/^https?:$/.test(location.protocol)) { try { const r = await fetch('/api/info', { cache: 'no-store' }); if (r.ok) { const j = await r.json(); if (j && (j.app === 'snrentals' || j.app === 'lacade')) { INFO = j; MODE = 'server'; } } } catch (e) {} }
 if (MODE === 'server') return bootServer();

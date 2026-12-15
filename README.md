@@ -1,4 +1,4 @@
-# S & N Rentals · v2.0.0
+# S & N Rentals · v2.1.0
 
 Rental management for **Block A and Block B (5 houses each)**, managed by **S & N Rental Management**.
 (Previously "Lacade Apartments". An existing Lacade database is used as it is and renamed on first start: nothing is lost.)
@@ -15,6 +15,7 @@ Rental management for **Block A and Block B (5 houses each)**, managed by **S & 
 - **Voice reports**: the caretaker taps the microphone and speaks Luganda or English ("Olupya lwa A3 bali 50k"). The system writes it down, shows it in big letters, reads it back, and the report waits for a director or the company to approve it before it counts.
 - **Reminders** on WhatsApp (3 days before, on the day, every 7 days while overdue), email buttons for tenants with an email address, and phone notifications for staff while the app is open or in the background.
 - **Sign-out**: the app signs out by itself after 10 minutes without use (Setup), the server after 30 minutes, and no login lasts more than 12 hours. Sign out button at the top; a director can sign out every device at once (Setup).
+- **My notepad (directors only, private)**: a colourful notepad on the phone and the computer. Type, or write and draw with a pen, finger or mouse (pen, highlighter, eraser, undo) on lined, squared or dotted paper in 7 colours. Mark what each page is for (to-do, idea, call, meeting, money, repair, urgent), pin, tick lists, search, bin (30 days), share or save as a picture. Write a time like "call the plumber about A3 tomorrow 9am" (also *enkya*, *leero*) and it offers to remind you; reminders ring inside the system with sound, a banner and a phone notification, with Done / Snooze. House numbers in a note open that tenant's account. A quick-note box sits on the dashboard and a pen button on every page. Only the director who wrote a note can see it.
 - Credit & arrears, expense till, cash & bank, block books, feedback, Excel import/export: as before.
 
 Users: directors, the management company, and the **caretaker** (voice reports only). Tenants use the **Tenant corner** with no login: `https://YOURNAME.pythonanywhere.com/#tenant`.
@@ -65,6 +66,7 @@ Free PythonAnywhere accounts can only call websites on PythonAnywhere's allowlis
 
 ## Good to know
 - WhatsApp: receipts, reminders, agreements and Trust CVs open WhatsApp with the message (and a private PDF link) ready; you tap Send. Sending with no tap needs a WhatsApp Business API account or an SMS gateway.
+- Notepad reminders ring while the system is open on a phone or computer (also in a background tab). Like other notifications, they cannot ring when every device has the system fully closed.
 - Phone notifications show while the app is open or in the background; when the app is fully closed they need a push service, which is not included.
 - Split rent with an outside financing company needs an agreement with that company first. Until then S & N Rental Management can fund plans itself.
 - The agreement terms are a plain-language starting template (edit them in Setup). Have a lawyer read them once.
@@ -74,5 +76,5 @@ Free PythonAnywhere accounts can only call websites on PythonAnywhere's allowlis
 ```
 server.py      the server (Python standard library only)
 wsgi.py        entry point for PythonAnywhere
-static/        the app: index.html, app.js, app.css, pdf.js (PDF writer), qr.js (QR codes, MIT), xlsx.js (Excel), sw.js, img/, fonts/ (Poppins, OFL)
+static/        the app: index.html, app.js, app.css, notepad.js + notepad.css (directors' notepad), pdf.js (PDF writer), qr.js (QR codes, MIT), xlsx.js (Excel), sw.js, img/, fonts/ (Poppins, OFL)
 ```

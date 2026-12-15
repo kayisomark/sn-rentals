@@ -35,7 +35,7 @@ from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 APP = "snrentals"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
@@ -87,6 +87,7 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, kind TEXT, mime TEXT, name TEXT, data BLOB, meta TEXT, created REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS verify (code TEXT PRIMARY KEY, body TEXT, created REAL, revoked INTEGER DEFAULT 0)")
+        c.execute("CREATE TABLE IF NOT EXISTS notepad (user TEXT PRIMARY KEY, body TEXT, ts REAL)")   # each director's private notepad
         cols = [r[1] for r in c.execute("PRAGMA table_info(sessions)").fetchall()]
         if "seen" not in cols:
             c.execute("ALTER TABLE sessions ADD COLUMN seen REAL")
@@ -222,6 +223,22 @@ def merge_group(old, new):
     if "notes" in res and isinstance(res["notes"], list):
         res["notes"] = sorted(res["notes"], key=lambda n: -(n.get("ts") or 0))[:150]
     return res
+
+
+def notepad_merge(old, new):
+    """The director's notepad: notes from the phone and the computer are joined by id; the newer edit of a note wins.
+    Deleted notes stay as a small marker for 30 days so every device learns about the delete."""
+    out = {}
+    for n in (old or []) + (new or []):
+        if not isinstance(n, dict) or not isinstance(n.get("id"), str) or len(n["id"]) > 40:
+            continue
+        o = out.get(n["id"])
+        if not o or (n.get("up") or 0) >= (o.get("up") or 0):
+            out[n["id"]] = n
+    cut = (time.time() - 30 * 86400) * 1000
+    keep = [n for n in out.values() if not (n.get("gone") and (n.get("up") or 0) < cut)]
+    keep.sort(key=lambda n: -(n.get("up") or 0))
+    return keep[:800]
 
 
 def fix_receipt_numbers(core, pay):
@@ -442,6 +459,8 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}th{{text-align:left;
             return self.send_json({"rev": rev, "groups": {r["name"]: r["body"] for r in rows}})
         if p == "/api/ping":
             return self.send_json({"ok": True, "version": VERSION})
+        if p == "/api/notepad":
+            return self.notepad(None)
         return self.err("Unknown address", 404)
 
     # ---- POST
@@ -481,11 +500,31 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}th{{text-align:left;
                 return self.make_verify(b, u)
             if p == "/api/email":
                 return self.email(b)
+            if p == "/api/notepad":
+                return self.notepad(b, u)
         except ValueError as e:
             return self.err(str(e))
         except Exception as e:  # noqa: BLE001
             return self.err("Server error: " + str(e), 500)
         return self.err("Unknown address", 404)
+
+    def notepad(self, b, u=None):
+        """GET: this director's notes. POST {notes: [...]}: join changed notes in. Only the director who wrote them sees them."""
+        u = u or self.me()
+        if not u:
+            return self.err("Please log in again.", 401)
+        if u.get("role") != "director":
+            return self.err("The notepad is for directors.", 403)
+        with LOCK, conn() as c:
+            r = c.execute("SELECT body FROM notepad WHERE user=?", (u["id"],)).fetchone()
+            notes = json.loads(r["body"]) if r else []
+            if b is not None:
+                new = b.get("notes")
+                if not isinstance(new, list):
+                    raise ValueError("Nothing to save.")
+                notes = notepad_merge(notes, new)
+                c.execute("INSERT OR REPLACE INTO notepad VALUES (?,?,?)", (u["id"], json.dumps(notes, separators=(",", ":")), time.time()))
+        return self.send_json({"notes": notes, "at": time.time()})
 
     def login(self, b):
         ip = self.client_ip()
