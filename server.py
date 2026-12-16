@@ -35,7 +35,7 @@ from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 APP = "snrentals"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
@@ -92,6 +92,29 @@ def init_db():
         if "seen" not in cols:
             c.execute("ALTER TABLE sessions ADD COLUMN seen REAL")
         rebrand(c)
+        set_owner(c)
+
+
+OWNER = "Sulaiman Galiwango"
+
+
+def set_owner(c):
+    """v2.2: the owner is Sulaiman Galiwango, the director. Once: the first director login and the first
+    director on WhatsApp summaries get his name (PINs do not change). After that, names are changed in Setup."""
+    core = load_group(c, "core")
+    if not core:
+        return
+    s = core.setdefault("settings", {})
+    if s.get("ownerSet"):
+        return
+    s["ownerSet"] = True
+    s["owner"] = s.get("owner") or OWNER
+    d = next((u for u in core.get("users", []) if u.get("role") == "director"), None)
+    if d:
+        d["name"] = s["owner"]
+    if isinstance(s.get("directors"), list) and s["directors"]:
+        s["directors"][0]["name"] = s["owner"]
+    put_group(c, "core", core)
 
 
 def rebrand(c):
@@ -137,18 +160,22 @@ def put_group(c, g, body):
     return rev
 
 
+def backup_dir():
+    return os.path.join(os.path.dirname(db_path()), "backups")
+
+
 def make_backup(tag):
     """A full copy of the database in data/backups. Keeps the newest 60."""
     if not os.path.exists(db_path()):
         return None
-    folder = os.path.join(os.path.dirname(db_path()), "backups")
+    folder = backup_dir()
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"snrentals_{tag}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
     src, dst = sqlite3.connect(db_path()), sqlite3.connect(path)
     src.backup(dst)
     dst.close()
     src.close()
-    old = sorted(f for f in os.listdir(folder) if f.startswith(("snrentals_", "lacade_")))
+    old = sorted((f for f in os.listdir(folder) if f.startswith(("snrentals_", "lacade_"))), key=lambda f: os.path.getmtime(os.path.join(folder, f)))
     for f in old[:-60]:
         try:
             os.remove(os.path.join(folder, f))
@@ -239,6 +266,18 @@ def notepad_merge(old, new):
     keep = [n for n in out.values() if not (n.get("gone") and (n.get("up") or 0) < cut)]
     keep.sort(key=lambda n: -(n.get("up") or 0))
     return keep[:800]
+
+
+def drop_removed(core):
+    """Houses and blocks a director removed stay removed (rows are joined by id, so a removal needs this list)."""
+    if not core or not isinstance(core.get("settings"), dict):
+        return
+    s = core["settings"]
+    gone_h, gone_b = set(s.get("removedHouses") or []), set(s.get("removedBlocks") or [])
+    if gone_h and isinstance(core.get("houses"), list):
+        core["houses"] = [h for h in core["houses"] if not (isinstance(h, dict) and h.get("id") in gone_h)]
+    if gone_b and isinstance(core.get("blocks"), list):
+        core["blocks"] = [b for b in core["blocks"] if not (isinstance(b, dict) and b.get("id") in gone_b)]
 
 
 def fix_receipt_numbers(core, pay):
@@ -447,6 +486,8 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}th{{text-align:left;
                 info["settings"] = {k: s.get(k) for k in ("name", "tag", "company", "currency", "cc", "office", "address", "receiptNote", "retMonths", "remindBefore", "repeatEvery", "fee", "splitPartner", "splitFee", "splitDays", "idleMin", "voiceLang")}
                 info["users"] = [{"id": u.get("id"), "name": u.get("name"), "role": u.get("role")} for u in core.get("users", [])]
                 info["houses"] = [{"id": h.get("id"), "block": h.get("block"), "type": h.get("type"), "rent": h.get("rent")} for h in core.get("houses", [])]
+                if isinstance(core.get("blocks"), list):
+                    info["blocks"] = [{"id": b.get("id"), "name": b.get("name"), "color": b.get("color")} for b in core["blocks"] if isinstance(b, dict)]
                 info["listings"] = listings(core, more)
             return self.send_json(info)
         if p == "/api/state":
@@ -461,7 +502,46 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}th{{text-align:left;
             return self.send_json({"ok": True, "version": VERSION})
         if p == "/api/notepad":
             return self.notepad(None)
+        if p in ("/api/backups", "/api/backup"):
+            u = self.me()
+            if not u:
+                return self.err("Please log in again.", 401)
+            if u.get("role") != "director":
+                return self.err("Only a director can download backups.", 403)
+            return self.backups() if p == "/api/backups" else self.backup_file((q.get("name") or [""])[0], u)
         return self.err("Unknown address", 404)
+
+    def backups(self):
+        """The copies kept in data/backups, newest first."""
+        folder = backup_dir()
+        out = []
+        for f in sorted(os.listdir(folder), reverse=True) if os.path.isdir(folder) else []:
+            if not f.endswith(".db") or not f.startswith(("snrentals_", "lacade_")):
+                continue
+            st = os.stat(os.path.join(folder, f))
+            m = re.match(r"^(?:snrentals|lacade)_(\w+?)_(\d{8})_(\d{6})\.db$", f)
+            kind = {"daily": "Daily backup", "manual": "Downloaded backup", "before_reset": "Before a reset or update"}.get(m.group(1) if m else "", "Backup")
+            when = dt.datetime.strptime(m.group(2) + m.group(3), "%Y%m%d%H%M%S").strftime("%d %b %Y %H:%M") if m else ""
+            out.append({"name": f, "size": st.st_size, "label": f"{kind} · {when}".strip(" ·"), "time": st.st_mtime})
+        out.sort(key=lambda x: -x["time"])
+        return self.send_json({"files": out})
+
+    def backup_file(self, name, u):
+        """No name: make a fresh full copy of the database now and send it. A name: send that kept copy."""
+        if name:
+            name = os.path.basename(name)
+            path = os.path.join(backup_dir(), name)
+            if not re.match(r"^[A-Za-z0-9_.-]+\.db$", name) or not os.path.isfile(path):
+                return self.err("That backup is not there.", 404)
+        else:
+            with LOCK:
+                path = make_backup("manual")
+            if not path:
+                return self.err("There is no database yet.", 404)
+            name = os.path.basename(path)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        self.send_bytes(data, "application/octet-stream", cache="no-store", extra={"Content-Disposition": f'attachment; filename="{name}"'})
 
     # ---- POST
     def do_POST(self):
@@ -566,6 +646,7 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}th{{text-align:left;
                 if not isinstance(new, dict):
                     raise ValueError("Bad data for " + g)
                 cur[g] = new if replace else merge_group(cur[g], new)
+            drop_removed(cur["core"])
             fix_receipt_numbers(cur["core"], cur["pay"])
             rev = get_rev(c) + 1
             touched = set(groups) | ({"core"} if "pay" in groups and cur["core"] else set())

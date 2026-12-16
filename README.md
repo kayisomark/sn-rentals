@@ -1,6 +1,22 @@
-# S & N Rentals · v2.1.0
+# S & N Rentals · v2.2.0
 
-Rental management for **Block A and Block B (5 houses each)**, managed by **S & N Rental Management**.
+## New in 2.2.0
+- **Rent till: Rent / Retainer / Rent + retainer buttons.** Tap *Retainer* when a tenant pays the retainer: all of it is held (refundable at move-out) and rent is not touched. *Rent + retainer* keeps the old rule (retainer first, the rest rent).
+- **Month paid for** on every rent payment (from month – to month, filled in by itself from the amount, can be changed) and the **date paid** stays as typed. Both show on the receipt, the WhatsApp message, the POS slip and the statement.
+- **Edit entries** (new page): correct any rent payment, expense or banking entry (amount, date, house/tenant, month, type, method, reference). Cancel and restore. Every change is kept with who made it and when. Edit buttons also on receipts, statements and the expense till.
+- **Blocks and houses**: *Houses & tenants → Add a block* (letter, name, colour, how many houses) and *Add a house* on each block. The dashboard picture, tills, books, charts, QR stickers and Excel all follow.
+- **Expense kinds**: *Agency fees* and *Brokerage fee* added.
+- **Backups** (Import, export & backup → 3 · Backups, directors only): download the full database now, a .json data backup, an Excel copy; download any backup the server kept; restore from a .json backup.
+- **Excel template v2**: new *Blocks & houses* sheet; Payments have *Date paid*, *Month paid for (from/to)* and *Type*; Banking has *To (Bank / Owners)*. Old files still import. New import choice **Update: make the system match this file** (directors; the server keeps a backup first).
+- The owner and director is **Sulaiman Galiwango**: on first start the first director login is renamed (PIN unchanged) and he is named on agreements. Change it in Setup.
+
+## Updating an existing PythonAnywhere site
+1. Replace the files in your site folder (e.g. `/home/lacadeapts/lacade-apartments`) with the files from this version (or `git pull`). Your data folder is not touched.
+2. Web tab → **Reload**. Then log in as a director and press Ctrl+F5 once.
+3. To load a corrected Excel file: Import, export & backup → *Update: make the system match this file* → choose the file → check the preview → Update.
+
+
+Rental management for **Block A and Block B (5 houses each), plus any blocks you add**, managed by **S & N Rental Management**.
 (Previously "Lacade Apartments". An existing Lacade database is used as it is and renamed on first start: nothing is lost.)
 
 ## What it does
@@ -16,7 +32,7 @@ Rental management for **Block A and Block B (5 houses each)**, managed by **S & 
 - **Reminders** on WhatsApp (3 days before, on the day, every 7 days while overdue), email buttons for tenants with an email address, and phone notifications for staff while the app is open or in the background.
 - **Sign-out**: the app signs out by itself after 10 minutes without use (Setup), the server after 30 minutes, and no login lasts more than 12 hours. Sign out button at the top; a director can sign out every device at once (Setup).
 - **My notepad (directors only, private)**: a colourful notepad on the phone and the computer. Type, or write and draw with a pen, finger or mouse (pen, highlighter, eraser, undo) on lined, squared or dotted paper in 7 colours. Mark what each page is for (to-do, idea, call, meeting, money, repair, urgent), pin, tick lists, search, bin (30 days), share or save as a picture. Write a time like "call the plumber about A3 tomorrow 9am" (also *enkya*, *leero*) and it offers to remind you; reminders ring inside the system with sound, a banner and a phone notification, with Done / Snooze. House numbers in a note open that tenant's account. A quick-note box sits on the dashboard and a pen button on every page. Only the director who wrote a note can see it.
-- Credit & arrears, expense till, cash & bank, block books, feedback, Excel import/export: as before.
+- Credit & arrears, expense till, cash & bank, block books, feedback: as before. Excel import/export and backups: see *New in 2.2.0*.
 
 Users: directors, the management company, and the **caretaker** (voice reports only). Tenants use the **Tenant corner** with no login: `https://YOURNAME.pythonanywhere.com/#tenant`.
 
@@ -31,7 +47,7 @@ Never upload that file to GitHub.
 python server.py            # real system   -> http://localhost:8107
 python server.py --demo     # practice copy -> http://localhost:8108  (fresh example data every start)
 ```
-Practice PINs: Director Robert **1111**, Director Aisha **2222**, S & N Rental Management **3333**, Caretaker **4444**. Change them in Setup.
+Practice PINs: Sulaiman Galiwango (director) **1111**, Director Aisha **2222**, S & N Rental Management **3333**, Caretaker **4444**. Change them in Setup.
 In an existing system the caretaker is added with **no PIN**: a director sets one in Setup before the caretaker can log in.
 
 ## PythonAnywhere
@@ -70,7 +86,7 @@ Free PythonAnywhere accounts can only call websites on PythonAnywhere's allowlis
 - Phone notifications show while the app is open or in the background; when the app is fully closed they need a push service, which is not included.
 - Split rent with an outside financing company needs an agreement with that company first. Until then S & N Rental Management can fund plans itself.
 - The agreement terms are a plain-language starting template (edit them in Setup). Have a lawyer read them once.
-- Data: `data/sn_rentals.db` (or the existing `lacade_apartments.db`), a backup every day in `data/backups` (newest 60 kept). Photos, voice notes and PDFs are stored in the same database.
+- Data: `data/sn_rentals.db` (or the existing `lacade_apartments.db`), a backup every day in `data/backups` (newest 60 kept); directors download them from Import, export & backup. Photos, voice notes and PDFs are stored in the same database.
 
 ## Files
 ```
